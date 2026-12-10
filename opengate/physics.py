@@ -490,9 +490,12 @@ class Region(GateObject):
     available_track_structure_em_physics = available_dna_em_physics + ("MicroElec",)
     available_microelec_base_lists = ("opt3", "opt4")
     available_microelec_low_energy_ionisation = ("penelope", "none")
-    # MicroElec inelastic data limits.
-    _microelec_electron_threshold_max = 10 * g4_units.keV
-    _microelec_proton_threshold_max = 10 * g4_units.MeV
+    # MicroElec data limits: (threshold attribute, model, limit, display unit).
+    _microelec_data_limits = (
+        ("microelec_electron_threshold", "e- inelastic", 10 * g4_units.keV, "keV"),
+        ("microelec_electron_threshold", "e- elastic", 500 * g4_units.keV, "keV"),
+        ("microelec_proton_threshold", "proton inelastic", 10 * g4_units.MeV, "MeV"),
+    )
     # EM constructor matching each MicroElec base list.
     _microelec_base_list_em_constructors = {
         "opt3": "G4EmStandardPhysics_option3",
@@ -568,8 +571,9 @@ class Region(GateObject):
         1.0 * g4_units.keV,
         {
             "doc": "Energy below which e- use the MicroElec models; above it, "
-            "the base-list models. Capped at the MicroElec data limits "
-            "(elastic 500 keV, inelastic 10 keV).",
+            "the base-list models. Each MicroElec e- model ends at the lower "
+            "of this value and its data limit (inelastic 10 keV, elastic "
+            "500 keV).",
         },
     )
     user_info_defaults["microelec_proton_threshold"] = (
@@ -725,28 +729,22 @@ class Region(GateObject):
             self._validate_microelec_config()
 
     def _validate_microelec_config(self):
-        for name, value, value_max in (
-            (
-                "microelec_electron_threshold",
-                self.microelec_electron_threshold,
-                self._microelec_electron_threshold_max,
-            ),
-            (
-                "microelec_proton_threshold",
-                self.microelec_proton_threshold,
-                self._microelec_proton_threshold_max,
-            ),
-        ):
+        for name in ("microelec_electron_threshold", "microelec_proton_threshold"):
+            value = getattr(self, name)
             if not isinstance(value, (int, float)) or value <= 0:
                 fatal(
                     f"Region '{self.name}': {name} must be a positive energy "
                     f"(in Geant4 units), got {value!r}."
                 )
-            if value > value_max:
+        for name, model, limit, unit in self._microelec_data_limits:
+            value = getattr(self, name)
+            if value > limit:
+                u = g4_units[unit]
                 warning(
-                    f"Region '{self.name}': {name}={value / g4_units.MeV:g} MeV "
-                    f"exceeds the MicroElec data limit ({value_max / g4_units.MeV:g} "
-                    f"MeV) and is capped to it."
+                    f"Region '{self.name}': {name}={value / u:g} {unit} exceeds "
+                    f"the MicroElec {model} data limit ({limit / u:g} {unit}); "
+                    f"the MicroElec {model} model ends at {limit / u:g} {unit} "
+                    f"and the base-list model is used above."
                 )
 
         base_list = self.microelec_base_list

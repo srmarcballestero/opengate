@@ -1,7 +1,10 @@
 import time
 import sys
 import os
+import shutil
+import tempfile
 import weakref
+from pathlib import Path
 from box import Box
 from anytree import PreOrderIter
 
@@ -56,6 +59,72 @@ def _set_microelec_work_function(structure_text: str, work_function: float) -> s
         else:
             out.append(line)
     return "\n".join(out) + "\n"
+
+
+def _g4_microelec_structure_name(material_name):
+    """``<name>`` of the ``Data_<name>.dat`` file that
+    G4MicroElecMaterialStructure reads for ``material_name``."""
+    return material_name[3:] if material_name.startswith("G4") else material_name
+
+
+def create_microelec_data_overlay(g4ledata, work_functions, directory):
+    """Create in ``directory`` a copy of the G4LEDATA folder ``g4ledata`` made of
+    symlinks, with MicroElec data files for the materials of ``work_functions``
+    (material_name: work function, Geant4 units). Return the copy's path.
+    """
+    g4ledata = Path(g4ledata).resolve()
+    overlay = Path(directory) / g4ledata.name
+    overlay.mkdir()
+    for entry in g4ledata.iterdir():
+        if entry.name != "microelec":
+            (overlay / entry.name).symlink_to(entry)
+    microelec_src = g4ledata / "microelec"
+    microelec = overlay / "microelec"
+    for dirpath, _, filenames in os.walk(microelec_src):
+        src_dir = Path(dirpath)
+        dst_dir = microelec / src_dir.relative_to(microelec_src)
+        dst_dir.mkdir()
+        for filename in filenames:
+            (dst_dir / filename).symlink_to(src_dir / filename)
+
+    template = "Si"
+    suffix = f"_{template}.dat"
+    structure_dir = microelec / "Structure"
+    template_structure = structure_dir / f"Data_{template}.dat"
+    template_files = [
+        p for p in microelec.rglob(f"*{suffix}") if p.parent != structure_dir
+    ]
+    supported_files = {
+        f"Data_{stem}.dat": stem for stem in microelec_supported_material_stems
+    }
+
+    surface_files = {}
+    for material, work_function in work_functions.items():
+        dst = structure_dir / f"Data_{_g4_microelec_structure_name(material)}.dat"
+        if dst.name in supported_files or dst.name in surface_files:
+            owner = surface_files.get(dst.name) or supported_files[dst.name]
+            fatal(
+                f"MicroElec reads the surface work function of material "
+                f"'{material}' from {dst.name}, which also holds the one of "
+                f"material '{owner}'. Rename material '{material}'."
+            )
+        if dst.is_symlink():
+            dst.unlink()
+        dst.write_text(
+            _set_microelec_work_function(template_structure.read_text(), work_function)
+        )
+        surface_files[dst.name] = material
+
+    for material in work_functions:
+        model_name = material[3:]
+        for src in template_files:
+            dst = src.with_name(src.name[: -len(suffix)] + f"_{model_name}.dat")
+            if not os.path.lexists(dst):
+                dst.symlink_to(src)
+        dst = structure_dir / f"Data_{_g4_microelec_structure_name(model_name)}.dat"
+        if not os.path.lexists(dst):
+            dst.symlink_to(template_structure)
+    return overlay
 
 
 class EngineBase:
@@ -324,6 +393,7 @@ class PhysicsEngine(EngineBase):
         self.g4_parallel_world_physics = []
         self.g4_dna_physics_activator = None
         self.g4_microelec_physics_activator = None
+        self._microelec_data_overlay = None
         self.g4_optical_material_tables = {}
         self.g4_physical_volumes = []
         self.g4_surface_properties = None
@@ -345,6 +415,7 @@ class PhysicsEngine(EngineBase):
         self.close_physics_constructors()
         self.release_g4_references()
         self.release_optical_surface_g4_references()
+        self.release_microelec_data_overlay()
         super().close()
 
     def release_g4_references(self):
@@ -421,15 +492,15 @@ class PhysicsEngine(EngineBase):
     _MICROELEC_VACUUM_LIKE_MAX_DENSITY = 1e-2  # g/cm3
 
     def _microelec_alias_unsupported_materials(self, microelec_regions):
-        """Create MicroElec data files for every geometry material without
-        MicroElec data (except "Vacuum").
+        """Provide MicroElec data files for every geometry material without
+        MicroElec data (except "Vacuum"), in a G4LEDATA overlay (see
+        ``create_microelec_data_overlay`` and ``set_microelec_data_overlay``).
 
         The MicroElec models and ``G4MicroElecSurface`` load data for every
         material-cuts couple, also outside the MicroElec regions, and abort on a
-        missing file. Cross-section files are symlinks to the files of a
-        supported material; they are never used, since the models outside the
-        regions are ``G4DummyModel``. The structure file is a copy with its work
-        function set to:
+        missing file. Cross-section files are never used, since the models
+        outside the regions are ``G4DummyModel``. The surface work function of
+        the material is:
 
         - the value in ``physics_manager.microelec_surface_work_functions``, if
           the material is listed;
@@ -439,11 +510,8 @@ class PhysicsEngine(EngineBase):
         ``G4MicroElecSurface`` uses the work-function difference of the two
         materials at a boundary as the surface barrier.
         """
-        from pathlib import Path
-
-        template = "Si"  # any material with MicroElec data
-        microelec_data = Path(g4.get_g4_data_paths()["G4LEDATA"]) / "microelec"
-        if not microelec_data.is_dir():
+        g4ledata = os.environ.get("G4LEDATA") or str(g4.get_g4_data_paths()["G4LEDATA"])
+        if not (Path(g4ledata) / "microelec").is_dir():
             return
 
         volume_manager = self.physics_manager.simulation.volume_manager
@@ -507,43 +575,30 @@ class PhysicsEngine(EngineBase):
                 f"as vacuum (zero work function) at region boundaries."
             )
 
-        # Geant4 derives the file name from the material name either by erasing
-        # the first three characters ("Brass" -> "ss") or by stripping a leading
-        # "G4_" ("Brass" -> "Brass"), depending on the call site.
-        def file_tokens(name):
-            forms = {name[3:], name[3:] if name.startswith("G4_") else name}
-            return {t for t in forms if t}
+        self.set_microelec_data_overlay(g4ledata, work_functions)
 
-        suffix = f"_{template}.dat"
-        donor_files = list(microelec_data.glob(f"**/*{suffix}"))
-        structure_name = f"Data_{template}.dat"
-        for material, wf in work_functions.items():
-            for token in file_tokens(material):
-                for src in donor_files:
-                    dst = src.with_name(src.name[: -len(suffix)] + f"_{token}.dat")
-                    is_structure = src.name == structure_name
-                    # Structure files of listed materials depend on the value.
-                    rewrite = is_structure and material in wf_overrides
-                    if (dst.is_symlink() or dst.exists()) and not rewrite:
-                        continue
-                    try:
-                        if is_structure:
-                            if dst.is_symlink():
-                                dst.unlink()
-                            dst.write_text(
-                                _set_microelec_work_function(src.read_text(), wf)
-                            )
-                        else:
-                            dst.symlink_to(src.name)  # relative link, same dir
-                    except OSError as e:
-                        fatal(
-                            f"MicroElec requires a data file for material "
-                            f"'{material}' ({dst.name}) because the material appears "
-                            f"in the geometry, but it could not be created ({e}). "
-                            f"The Geant4 data directory may be read-only. Either "
-                            f"make it writable, use a MicroElec-supported world "
-                            f"material, or name the surrounding material 'Vacuum'."
-                        )
+    def set_microelec_data_overlay(self, g4ledata, work_functions):
+        """Set G4LEDATA to a MicroElec data overlay of ``g4ledata`` (see
+        ``create_microelec_data_overlay``) in a temporary folder, until
+        ``release_microelec_data_overlay``."""
+        self.release_microelec_data_overlay()
+        directory = tempfile.mkdtemp(prefix="opengate_microelec_")
+        cleanup = weakref.finalize(self, shutil.rmtree, directory, True)
+        overlay = create_microelec_data_overlay(g4ledata, work_functions, directory)
+        self._microelec_data_overlay = (cleanup, os.environ.get("G4LEDATA"))
+        os.environ["G4LEDATA"] = str(overlay)
+
+    def release_microelec_data_overlay(self):
+        """Restore G4LEDATA and delete the MicroElec data overlay, if any."""
+        if self._microelec_data_overlay is None:
+            return
+        cleanup, previous_g4ledata = self._microelec_data_overlay
+        if previous_g4ledata is None:
+            os.environ.pop("G4LEDATA", None)
+        else:
+            os.environ["G4LEDATA"] = previous_g4ledata
+        cleanup()
+        self._microelec_data_overlay = None
 
     def initialize_microelec_physics_regions(self):
         microelec_regions = [

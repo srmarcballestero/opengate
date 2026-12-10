@@ -1211,7 +1211,8 @@ class PhysicsManager(GateObject):
         Arguments left to None keep the region values:
 
         - ``electron_threshold``: energy below which e- use MicroElec (default
-          1 keV, capped at 10 keV).
+          1 keV). The MicroElec inelastic model ends at 10 keV at most, the
+          elastic model at 500 keV at most.
         - ``proton_threshold``: energy below which protons use MicroElec
           (default 2 MeV, capped at 10 MeV).
         - ``base_list``: 'opt3' or 'opt4' (default). Must match the EM part of

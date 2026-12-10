@@ -3,13 +3,17 @@
 
 # Surface work-function override: a custom "Brass" world (no MicroElec data,
 # Cu 0.7 / Zn 0.3, 8.55 g/cm3, I = 324.4 eV) around a G4_Cu MicroElec region,
-# with the Brass work function set to Cu's. The simulation initializes and
-# Data_Brass.dat carries the supplied work function.
+# with the Brass work function set to Cu's. The G4LEDATA overlay holds
+# Data_Brass.dat with the supplied work function, the simulation initializes,
+# and the Geant4 data folder and G4LEDATA are unchanged afterwards.
 
+import os
+import tempfile
 from pathlib import Path
 
 import opengate as gate
 import opengate_core as g4
+from opengate.engines import create_microelec_data_overlay
 from opengate.tests import utility
 
 TARGET_NAME = "target"
@@ -17,12 +21,10 @@ BULK_MATERIAL = "Brass"  # custom-named, dense (8.55 g/cm3), no MicroElec data
 SKIN_MATERIAL = "G4_Cu"  # database material, in the MicroElec region
 WORK_FUNCTION_EV = 4.2  # Cu work function (eV): makes the Cu/Brass step zero
 
-# Data files are written for both name forms: first three characters erased
-# ("ss") and "G4_" stripped ("Brass"). G4MicroElecSurface reads the latter.
-BULK_TOKEN_ERASE3 = BULK_MATERIAL[3:]
-BULK_TOKEN_SURFACE = (
-    BULK_MATERIAL[3:] if BULK_MATERIAL.startswith("G4_") else BULK_MATERIAL
-)
+# The MicroElec models read the files of "ss" (first three characters erased),
+# G4MicroElecSurface the structure file of "Brass".
+BULK_TOKEN_MODELS = BULK_MATERIAL[3:]
+BULK_TOKEN_SURFACE = BULK_MATERIAL
 
 
 def build_sim(with_override):
@@ -86,18 +88,55 @@ def read_work_function_ev(structure_file):
     return None
 
 
-def cleanup_generated_files(microelec_dir):
-    for token in {BULK_TOKEN_ERASE3, BULK_TOKEN_SURFACE}:
-        for f in microelec_dir.glob(f"**/*_{token}.dat"):
-            f.unlink()
+def list_tree(folder):
+    return sorted(
+        (str(p.relative_to(folder)), os.path.islink(p)) for p in folder.rglob("*")
+    )
+
+
+def check_overlay(g4ledata):
+    eV = gate.g4_units.eV
+    with tempfile.TemporaryDirectory() as directory:
+        overlay = create_microelec_data_overlay(
+            g4ledata, {BULK_MATERIAL: WORK_FUNCTION_EV * eV}, directory
+        )
+        microelec = overlay / "microelec"
+        surface_file = microelec / "Structure" / f"Data_{BULK_TOKEN_SURFACE}.dat"
+        value = read_work_function_ev(surface_file)
+        ok = (
+            not surface_file.is_symlink()
+            and value is not None
+            and abs(value - WORK_FUNCTION_EV) < 1e-6
+        )
+        utility.print_test(
+            ok,
+            f"overlay Data_{BULK_TOKEN_SURFACE}.dat WorkFunction = {value} eV "
+            f"(expected {WORK_FUNCTION_EV} eV)",
+        )
+        model_files = [
+            microelec / "Structure" / f"Data_{BULK_TOKEN_MODELS}.dat",
+            microelec / f"sigma_elastic_e_{BULK_TOKEN_MODELS}.dat",
+            microelec / "Elastic" / f"elsepa_elastic_cross_e_{BULK_TOKEN_MODELS}.dat",
+        ]
+        b = all(f.exists() for f in model_files)
+        utility.print_test(b, f"overlay has the model files of '{BULK_TOKEN_MODELS}'")
+        ok = ok and b
+        b = (overlay / "livermore").resolve() == (g4ledata / "livermore").resolve()
+        utility.print_test(b, "overlay links the other G4LEDATA folders")
+        ok = ok and b
+    return ok
 
 
 if __name__ == "__main__":
-    microelec_dir = Path(g4.get_g4_data_paths()["G4LEDATA"]) / "microelec"
-    cleanup_generated_files(microelec_dir)  # start from a clean state
+    g4ledata = Path(
+        os.environ.get("G4LEDATA") or g4.get_g4_data_paths()["G4LEDATA"]
+    ).resolve()
+    g4ledata_env = os.environ.get("G4LEDATA")
+    microelec_before = list_tree(g4ledata / "microelec")
+
+    overlay_ok = check_overlay(g4ledata)
 
     init_ok = False
-    wf_ok = False
     sim = build_sim(with_override=True)
     try:
         sim.run(start_new_process=False)
@@ -106,19 +145,9 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"  [FAIL] override run did not initialize: {e}")
 
-    if init_ok:
-        structure_file = microelec_dir / "Structure" / f"Data_{BULK_TOKEN_SURFACE}.dat"
-        if not structure_file.exists():
-            print(f"  [FAIL] expected {structure_file} to be written")
-        else:
-            value = read_work_function_ev(structure_file)
-            wf_ok = value is not None and abs(value - WORK_FUNCTION_EV) < 1e-6
-            status = "PASS" if wf_ok else "FAIL"
-            print(
-                f"  [{status}] Data_{BULK_TOKEN_SURFACE}.dat WorkFunction = {value} "
-                f"eV (expected {WORK_FUNCTION_EV} eV)"
-            )
+    data_ok = list_tree(g4ledata / "microelec") == microelec_before
+    utility.print_test(data_ok, "Geant4 microelec data folder unchanged")
+    env_ok = os.environ.get("G4LEDATA") == g4ledata_env
+    utility.print_test(env_ok, f"G4LEDATA restored: {os.environ.get('G4LEDATA')}")
 
-    cleanup_generated_files(microelec_dir)  # do not pollute the shared G4 data dir
-
-    utility.test_ok(init_ok and wf_ok)
+    utility.test_ok(overlay_ok and init_ok and data_ok and env_ok)
