@@ -1,7 +1,10 @@
 import time
 import sys
 import os
+import shutil
+import tempfile
 import weakref
+from pathlib import Path
 from box import Box
 from anytree import PreOrderIter
 
@@ -16,6 +19,8 @@ from .physics import (
     cut_particle_names,
     create_g4_optical_properties_table,
     load_optical_properties_from_xml,
+    microelec_supported_material_stems,
+    microelec_material_stem,
 )
 from .base import GateSingletonFatal
 from .logger import logger
@@ -47,6 +52,88 @@ _optical_no_rindex_consequence = (
     "killed at its boundary (their energy is deposited locally), and no optical "
     "photon can be produced in it."
 )
+
+
+def _set_microelec_work_function(structure_text: str, work_function: float) -> str:
+    """Return a MicroElec structure file with its work function
+    set to ``work_function``.
+    """
+    value_ev = work_function / g4.G4UnitDefinition.GetValueOf("eV")
+    out = []
+    for line in structure_text.splitlines():
+        tokens = line.split()
+        # format: <count> <name> <unit> <value...>
+        if len(tokens) >= 4 and tokens[1] == "WorkFunction":
+            out.append(f"{tokens[0]} {tokens[1]} eV {value_ev:.10g}")
+        else:
+            out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def _g4_microelec_structure_name(material_name):
+    """``<name>`` of the ``Data_<name>.dat`` file that
+    G4MicroElecMaterialStructure reads for ``material_name``."""
+    return material_name[3:] if material_name.startswith("G4") else material_name
+
+
+def create_microelec_data_overlay(g4ledata, work_functions, directory):
+    """Create in ``directory`` a copy of the G4LEDATA folder ``g4ledata`` made of
+    symlinks, with MicroElec data files for the materials of ``work_functions``.
+    Return the copy's path.
+    """
+    g4ledata = Path(g4ledata).resolve()
+    overlay = Path(directory) / g4ledata.name
+    overlay.mkdir()
+    for entry in g4ledata.iterdir():
+        if entry.name != "microelec":
+            (overlay / entry.name).symlink_to(entry)
+    microelec_src = g4ledata / "microelec"
+    microelec = overlay / "microelec"
+    for dirpath, _, filenames in os.walk(microelec_src):
+        src_dir = Path(dirpath)
+        dst_dir = microelec / src_dir.relative_to(microelec_src)
+        dst_dir.mkdir()
+        for filename in filenames:
+            (dst_dir / filename).symlink_to(src_dir / filename)
+
+    template = "Si"
+    suffix = f"_{template}.dat"
+    structure_dir = microelec / "Structure"
+    template_structure = structure_dir / f"Data_{template}.dat"
+    template_files = [
+        p for p in microelec.rglob(f"*{suffix}") if p.parent != structure_dir
+    ]
+    supported_files = {
+        f"Data_{stem}.dat": stem for stem in microelec_supported_material_stems
+    }
+
+    surface_files = {}
+    for material, work_function in work_functions.items():
+        dst = structure_dir / f"Data_{_g4_microelec_structure_name(material)}.dat"
+        if dst.name in supported_files or dst.name in surface_files:
+            owner = surface_files.get(dst.name) or supported_files[dst.name]
+            fatal(
+                f"MicroElec reads the surface work function of material "
+                f"'{material}' from {dst.name}, which also holds the one of "
+                f"material '{owner}'. Rename material '{material}'."
+            )
+        if dst.is_symlink():
+            dst.unlink()
+        dst.write_text(
+            _set_microelec_work_function(template_structure.read_text(), work_function)
+        )
+        surface_files[dst.name] = material
+
+    for material in work_functions:
+        model_name = material[3:]
+        for src in template_files:
+            dst = src.with_name(src.name[: -len(suffix)] + f"_{model_name}.dat")
+            if not os.path.lexists(dst):
+                dst.symlink_to(src)
+        dst = structure_dir / f"Data_{_g4_microelec_structure_name(model_name)}.dat"
+        if not os.path.lexists(dst):
+            dst.symlink_to(template_structure)
+    return overlay
 
 
 class EngineBase:
@@ -314,6 +401,8 @@ class PhysicsEngine(EngineBase):
         self.g4_em_parameters = None
         self.g4_parallel_world_physics = []
         self.g4_dna_physics_activator = None
+        self.g4_microelec_physics_activator = None
+        self._microelec_data_overlay = None
         self.g4_optical_material_tables = {}
         self.g4_physical_volumes = []
         self.g4_surface_properties = None
@@ -335,6 +424,7 @@ class PhysicsEngine(EngineBase):
         self.close_physics_constructors()
         self.release_g4_references()
         self.release_optical_surface_g4_references()
+        self.release_microelec_data_overlay()
         super().close()
 
     def release_g4_references(self):
@@ -347,6 +437,7 @@ class PhysicsEngine(EngineBase):
         self.g4_em_parameters = None
         self.g4_parallel_world_physics = []
         self.g4_dna_physics_activator = None
+        self.g4_microelec_physics_activator = None
         self.g4_optical_material_tables = {}
         self.g4_physical_volumes = []
         self.g4_surface_properties = None
@@ -386,6 +477,7 @@ class PhysicsEngine(EngineBase):
         """
         self.initialize_physics_list()
         self.initialize_dna_physics_regions()
+        self.initialize_microelec_physics_regions()
         self.initialize_g4_em_parameters()
         self.initialize_user_limits_physics()
         self.initialize_physics_biasing()
@@ -393,7 +485,7 @@ class PhysicsEngine(EngineBase):
 
     def initialize_dna_physics_regions(self):
         if not any(
-            region.track_structure_em_physics is not None
+            region.track_structure_em_physics not in (None, "MicroElec")
             for region in self.physics_manager.regions.values()
         ):
             return
@@ -403,6 +495,160 @@ class PhysicsEngine(EngineBase):
             self.physics_manager.simulation.g4_verbose_level
         )
         self.g4_augmented_physics_list.RegisterPhysics(self.g4_dna_physics_activator)
+
+    # Max density of a material without MicroElec data that is treated as vacuum
+    # (work function 0) at MicroElec region boundaries.
+    _MICROELEC_VACUUM_LIKE_MAX_DENSITY = 1e-2  # g/cm3
+
+    def _microelec_alias_unsupported_materials(self, microelec_regions):
+        """Provide MicroElec data files for every geometry material without
+        MicroElec data (except "Vacuum"), in a G4LEDATA symlinked clone.
+
+        The MicroElec models and ``G4MicroElecSurface`` load data for every
+        material-cuts couple, also outside the MicroElec regions, and abort if a
+        material is missing its data. Cross-section files are never used,
+        since the models outside the regions are ``G4DummyModel``.
+
+        The surface work function of the material is either:
+
+        (a) the value in ``physics_manager.microelec_surface_work_functions``,
+            if the material is listed there, or
+        (b) otherwise 0 (vacuum), which requires a density below
+          ``_MICROELEC_VACUUM_LIKE_MAX_DENSITY``. Denser materials raise a fatal
+          error.
+
+        ``G4MicroElecSurface`` uses the work-function difference of the two
+        materials at a boundary as the surface barrier.
+        """
+        g4ledata = os.environ.get("G4LEDATA") or str(g4.get_g4_data_paths()["G4LEDATA"])
+        if not (Path(g4ledata) / "microelec").is_dir():
+            return
+
+        volume_manager = self.physics_manager.simulation.volume_manager
+        g_cm3 = g4.G4UnitDefinition.GetValueOf("g/cm3")
+        vacuum_like_max_density = self._MICROELEC_VACUUM_LIKE_MAX_DENSITY * g_cm3
+        wf_overrides = self.physics_manager.microelec_surface_work_functions
+
+        materials = set()
+        for vol in volume_manager.volumes.values():
+            material = getattr(vol, "material", None)
+            if material is None or material == "Vacuum":
+                continue
+            if microelec_material_stem(material) in microelec_supported_material_stems:
+                continue
+            materials.add(material)
+
+        for material in wf_overrides:
+            if microelec_material_stem(material) in microelec_supported_material_stems:
+                warning(
+                    f"MicroElec: surface work-function override for '{material}' "
+                    f"is ignored because the material has MicroElec database data, so "
+                    f"its tabulated work function is used."
+                )
+            elif material not in materials:
+                warning(
+                    f"MicroElec: surface work-function override for '{material}' "
+                    f"is ignored because no geometry volume uses that material."
+                )
+        if not materials:
+            return
+
+        work_functions = {}
+        for material in sorted(materials):
+            if material in wf_overrides:
+                wf = wf_overrides[material]
+                work_functions[material] = wf
+                warning(
+                    f"MicroElec: material '{material}' has no MicroElec data, so its "
+                    f"surface work function is set to the user-supplied "
+                    f"{wf / g4.G4UnitDefinition.GetValueOf('eV'):g} eV at region "
+                    f"boundaries."
+                )
+                continue
+            density = volume_manager.find_or_build_material(material).GetDensity()
+            if density > vacuum_like_max_density:
+                fatal(
+                    f"Material '{material}' surrounds a MicroElec region but has no "
+                    f"MicroElec data and is not vacuum-like "
+                    f"(density {density / g_cm3:.3g} g/cm3 > "
+                    f"{self._MICROELEC_VACUUM_LIKE_MAX_DENSITY:g} g/cm3). MicroElec "
+                    f"has no valid surface/cross-section treatment for it, so it "
+                    f"cannot be auto-aliased to vacuum. Use a MicroElec-supported "
+                    f"material, a 'Vacuum'/vacuum-like material for volumes "
+                    f"adjacent to the region, or give it an explicit work function "
+                    f"via physics_manager.set_microelec_surface_work_function(...)."
+                )
+            work_functions[material] = 0.0
+            warning(
+                f"MicroElec: material '{material}' has no MicroElec data, so it is "
+                f"vacuum-like (density {density / g_cm3:.3g} g/cm3) and is treated "
+                f"as vacuum (zero work function) at region boundaries."
+            )
+
+        self.set_microelec_data_overlay(g4ledata, work_functions)
+
+    def set_microelec_data_overlay(self, g4ledata, work_functions):
+        """Set G4LEDATA to a MicroElec data overlay of ``g4ledata`` (see
+        ``create_microelec_data_overlay``) in a temporary folder, until
+        ``release_microelec_data_overlay``."""
+        self.release_microelec_data_overlay()
+        directory = tempfile.mkdtemp(prefix="opengate_microelec_")
+        cleanup = weakref.finalize(self, shutil.rmtree, directory, True)
+        overlay = create_microelec_data_overlay(g4ledata, work_functions, directory)
+        self._microelec_data_overlay = (cleanup, os.environ.get("G4LEDATA"))
+        os.environ["G4LEDATA"] = str(overlay)
+
+    def release_microelec_data_overlay(self):
+        """Restore G4LEDATA and delete the MicroElec data overlay, if any."""
+        if self._microelec_data_overlay is None:
+            return
+        cleanup, previous_g4ledata = self._microelec_data_overlay
+        if previous_g4ledata is None:
+            os.environ.pop("G4LEDATA", None)
+        else:
+            os.environ["G4LEDATA"] = previous_g4ledata
+        cleanup()
+        self._microelec_data_overlay = None
+
+    def initialize_microelec_physics_regions(self):
+        microelec_regions = [
+            region
+            for region in self.physics_manager.regions.values()
+            if region.track_structure_em_physics == "MicroElec"
+        ]
+        if not microelec_regions:
+            return
+        self._microelec_alias_unsupported_materials(microelec_regions)
+
+        self.g4_microelec_physics_activator = g4.GateMicroElecPhysics(
+            self.physics_manager.simulation.g4_verbose_level
+        )
+        activator = self.g4_microelec_physics_activator
+        for region in microelec_regions:
+            activator.AddRegion(region.name)
+            activator.SetRegionBaseList(region.name, region.microelec_base_list)
+            activator.SetRegionLowEnergyIonisation(
+                region.name,
+                region.microelec_low_energy_ionisation or "automatic",
+            )
+            activator.SetRegionElectronThreshold(
+                region.name, region.microelec_electron_threshold
+            )
+            activator.SetRegionProtonThreshold(
+                region.name, region.microelec_proton_threshold
+            )
+            activator.SetRegionActivateProtonModels(
+                region.name, bool(region.microelec_activate_proton_models)
+            )
+            activator.SetRegionActivateAlphaModels(
+                region.name, bool(region.microelec_activate_alpha_models)
+            )
+            activator.SetRegionActivateIonModels(
+                region.name, bool(region.microelec_activate_ion_models)
+            )
+        self.g4_augmented_physics_list.RegisterPhysics(
+            self.g4_microelec_physics_activator
+        )
 
     def initialize_after_runmanager(self):
         """ """
@@ -481,7 +727,26 @@ class PhysicsEngine(EngineBase):
     def initialize_g4_em_parameters(self):
         self.g4_em_parameters = g4.G4EmParameters.Instance()
 
-        self.g4_em_parameters.SetApplyCuts(self.physics_manager.apply_cuts)
+        has_microelec = any(
+            region.track_structure_em_physics == "MicroElec"
+            for region in self.physics_manager.regions.values()
+        )
+        apply_cuts = self.physics_manager.apply_cuts
+        if apply_cuts is None:
+            apply_cuts = not has_microelec
+            if has_microelec:
+                logger.info(
+                    "MicroElec: apply_cuts is off, so that the MicroElec "
+                    "secondaries below the production cuts are tracked."
+                )
+        elif apply_cuts and has_microelec:
+            warning(
+                "MicroElec: apply_cuts is on. The MicroElec secondaries below the "
+                "e- production threshold (at least the lower edge of the cut "
+                "table, 990 eV by default) are not tracked, so there is no "
+                "low-energy cascade. Leave apply_cuts unset to turn it off."
+            )
+        self.g4_em_parameters.SetApplyCuts(apply_cuts)
 
         if self.physics_manager.em_parameters.fluo is not None:
             self.g4_em_parameters.SetFluo(self.physics_manager.em_parameters.fluo)
@@ -497,6 +762,22 @@ class PhysicsEngine(EngineBase):
             self.g4_em_parameters.SetDeexcitationIgnoreCut(
                 self.physics_manager.em_parameters.deexcitation_ignore_cut
             )
+
+        if has_microelec:
+            # final range = min(final range, e- cut), in every region
+            self.g4_em_parameters.SetUseCutAsFinalRange(True)
+            logger.info(
+                "MicroElec: UseCutAsFinalRange is on. In every region, the final "
+                "range of the energy-loss steps is at most the e- production cut."
+            )
+
+        # MicroElec regions without em_switches get de-excitation on
+        microelec_deex_regions = [
+            region
+            for region in self.physics_manager.regions.values()
+            if region.track_structure_em_physics == "MicroElec"
+            and all(v is None for v in region.em_switches.values())
+        ]
 
         # set the deex switches only if the user has touched them.
         # Let G4 set its defaults otherwise (i.e. of all are None)
@@ -517,9 +798,19 @@ class PhysicsEngine(EngineBase):
                 self.physics_manager.em_switches_world.auger,
                 self.physics_manager.em_switches_world.pixe,
             )
+        elif microelec_deex_regions:
+            self.g4_em_parameters.SetDeexActiveRegion(
+                "world",
+                self.g4_em_parameters.Fluo(),
+                self.g4_em_parameters.Auger(),
+                self.g4_em_parameters.Pixe(),
+            )
+        for region in microelec_deex_regions:
+            self.g4_em_parameters.SetDeexActiveRegion(region.name, True, True, True)
         for region in self.physics_manager.regions.values():
             region.initialize_em_switches()
-            if region.track_structure_em_physics is not None:
+            # MicroElec regions are configured by GateMicroElecPhysics
+            if region.track_structure_em_physics not in (None, "MicroElec"):
                 self.g4_em_parameters.AddDNA(
                     region.name,
                     _translate_track_structure_em_physics_to_geant4(

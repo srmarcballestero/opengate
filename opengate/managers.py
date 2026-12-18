@@ -741,9 +741,13 @@ class PhysicsManager(GateObject):
             },
         ),
         "apply_cuts": (
-            True,
+            None,
             {
-                "doc": "Flag to turn of cuts 'on the fly'. Still under development in Gate."
+                "doc": "Apply the production cuts to the secondaries of discrete EM "
+                "processes (G4EmParameters::SetApplyCuts): secondaries below the "
+                "cut are not tracked and their energy is deposited locally. "
+                "None: True, or False if a MicroElec region exists, since the "
+                "MicroElec secondaries lie below the cuts."
             },
         ),
         "energy_range_min": (
@@ -828,6 +832,18 @@ class PhysicsManager(GateObject):
             Box(),
             {
                 "doc": "Dict of material_name:energy_value, such that: sim.physics_manager.material_ionisation_potential['IEC_PLASTIC'] = 5.0 * eV. "
+            },
+        ),
+        "microelec_surface_work_functions": (
+            Box(),
+            {
+                "doc": "MicroElec surface work functions of materials without "
+                "MicroElec data, as material_name: work_function, e.g. "
+                "sim.physics_manager.microelec_surface_work_functions['Brass'] = 4.2 * eV. "
+                "G4MicroElecSurface uses the work-function difference between the "
+                "two materials at a boundary as the surface potential barrier. Materials "
+                "without MicroElec data that are not listed get 0 (vacuum) and must "
+                "be vacuum-like. Ignored for materials with MicroElec data.",
             },
         ),
         # "processes_to_bias": (
@@ -1165,6 +1181,121 @@ class PhysicsManager(GateObject):
                 f"Cannot set track-structure EM physics: region '{region_name}' does not exist."
             )
         region.track_structure_em_physics = track_structure_em_physics
+
+    # --- MicroElec ----------------------------------------------------------
+    def _set_region_microelec_em_physics(
+        self,
+        region,
+        electron_threshold=None,
+        proton_threshold=None,
+        base_list=None,
+        low_energy_ionisation=None,
+        activate_proton_models=None,
+        activate_alpha_models=None,
+        activate_ion_models=None,
+    ):
+        region.track_structure_em_physics = "MicroElec"
+        for attribute, value in (
+            ("microelec_electron_threshold", electron_threshold),
+            ("microelec_proton_threshold", proton_threshold),
+            ("microelec_base_list", base_list),
+            ("microelec_low_energy_ionisation", low_energy_ionisation),
+            ("microelec_activate_proton_models", activate_proton_models),
+            ("microelec_activate_alpha_models", activate_alpha_models),
+            ("microelec_activate_ion_models", activate_ion_models),
+        ):
+            if value is not None:
+                setattr(region, attribute, value)
+
+    def set_microelec_em_physics(
+        self,
+        volume_name,
+        *,
+        electron_threshold=None,
+        proton_threshold=None,
+        base_list=None,
+        low_energy_ionisation=None,
+        activate_proton_models=None,
+        activate_alpha_models=None,
+        activate_ion_models=None,
+    ):
+        """Use MicroElec track-structure EM physics in the region of a volume.
+
+        Arguments left to None keep the region values:
+
+        - ``electron_threshold``: energy below which e- use MicroElec (default
+          1 keV). The MicroElec inelastic model ends at 10 keV at most, the
+          elastic model at 500 keV at most.
+        - ``proton_threshold``: energy below which protons use MicroElec
+          (default 2 MeV, capped at 10 MeV).
+        - ``base_list``: 'opt3' or 'opt4' (default). Must match the EM part of
+          ``physics_list_name``.
+        - ``low_energy_ionisation``: 'penelope' or 'none' (default: follow the
+          base list).
+        - ``activate_proton_models``, ``activate_alpha_models``,
+          ``activate_ion_models``: per-species MicroElec switches (default True).
+
+        De-excitation (fluo, Auger, PIXE) is on in the region unless its
+        ``em_switches`` are set. The global EM parameters are those of the
+        physics list.
+        """
+        volume_name = self._normalize_volume_name(volume_name)
+        region = self.find_or_create_region(volume_name)
+        self._set_region_microelec_em_physics(
+            region,
+            electron_threshold=electron_threshold,
+            proton_threshold=proton_threshold,
+            base_list=base_list,
+            low_energy_ionisation=low_energy_ionisation,
+            activate_proton_models=activate_proton_models,
+            activate_alpha_models=activate_alpha_models,
+            activate_ion_models=activate_ion_models,
+        )
+
+    def set_microelec_em_physics_in_region(
+        self,
+        region_name,
+        *,
+        electron_threshold=None,
+        proton_threshold=None,
+        base_list=None,
+        low_energy_ionisation=None,
+        activate_proton_models=None,
+        activate_alpha_models=None,
+        activate_ion_models=None,
+    ):
+        """Same as :meth:`set_microelec_em_physics`, for an existing region."""
+        try:
+            region = self.regions[region_name]
+        except KeyError:
+            fatal(
+                f"Cannot set MicroElec EM physics: region '{region_name}' does not exist."
+            )
+        self._set_region_microelec_em_physics(
+            region,
+            electron_threshold=electron_threshold,
+            proton_threshold=proton_threshold,
+            base_list=base_list,
+            low_energy_ionisation=low_energy_ionisation,
+            activate_proton_models=activate_proton_models,
+            activate_alpha_models=activate_alpha_models,
+            activate_ion_models=activate_ion_models,
+        )
+
+    def set_microelec_surface_work_function(self, material_name, work_function):
+        """Set the MicroElec surface work function of a material without
+        MicroElec data (see ``microelec_surface_work_functions``).
+
+        ``material_name`` is the Geant4 material name, including any ``G4_``
+        prefix.
+        """
+        if not isinstance(work_function, (int, float)) or work_function < 0:
+            fatal(
+                f"MicroElec surface work function for material "
+                f"'{material_name}' must be a non-negative energy (in Geant4 "
+                f"units), got {work_function!r}."
+            )
+        self.microelec_surface_work_functions[material_name] = work_function
 
     def set_user_limits_particles(self, particle_names):
         raise GateDeprecationError(

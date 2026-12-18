@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 import opengate_core as g4
 
 from .exception import warning, fatal, GateImplementationError
+from .logger import logger
 from .definitions import FLOAT_MAX
 from .decorators import requires_fatal
 from .base import GateObject, process_cls
@@ -418,10 +419,72 @@ class PhysicsListBuilder(GateObject):
         return s
 
 
+# Materials with MicroElec data in G4EMLOW/microelec, without the "G4_" prefix.
+microelec_supported_material_stems = frozenset(
+    [
+        "Al",
+        "ALUMINUM_OXIDE",
+        "Ag",
+        "Au",
+        "BORON_NITRIDE",
+        "Be",
+        "C",
+        "Cu",
+        "Fe",
+        "Ge",
+        "KAPTON",
+        "Ni",
+        "Si",
+        "SILICON_DIOXIDE",
+        "Ti",
+        "TITANIUM_NITRIDE",
+        "W",
+    ]
+)
+
+
+# Default e- production cut, and final range, in MicroElec regions.
+microelec_electron_cut = 1 * g4_units.nm
+
+
+def microelec_material_stem(material_name):
+    """``material_name`` without a leading "G4_"."""
+    return material_name[3:] if material_name.startswith("G4_") else material_name
+
+
+def physics_list_em_constructor_name(physics_list_name):
+    """Name of the EM constructor used by a GATE physics list."""
+    if physics_list_name in PhysicsListBuilder.available_g4_physics_constructors:
+        return physics_list_name
+    _, suffix = _split_reference_physics_list_name(physics_list_name)
+    # No suffix or "_EM0": default EM (opt0).
+    return reference_physics_list_em_extensions.get(suffix) or "G4EmStandardPhysics"
+
+
+def _setter_hook_lowercase(self, value):
+    return value.lower() if isinstance(value, str) else value
+
+
+def _setter_hook_track_structure_em_physics(self, track_structure_em_physics):
+    current = self.user_info["track_structure_em_physics"]
+    if (
+        current is not None
+        and track_structure_em_physics is not None
+        and (current == "MicroElec") != (track_structure_em_physics == "MicroElec")
+    ):
+        fatal(
+            f"Region '{self.name}' uses track-structure EM physics '{current}' and "
+            f"cannot be switched to '{track_structure_em_physics}': DNA and "
+            f"MicroElec cannot be combined in a region. Set "
+            f"track_structure_em_physics to None first to replace it."
+        )
+    return track_structure_em_physics
+
+
 class Region(GateObject):
     """FIXME: Documentation of the Region class."""
 
-    available_track_structure_em_physics = (
+    available_dna_em_physics = (
         "G4EmDNAPhysics",
         "G4EmDNAPhysics_option2",
         "G4EmDNAPhysics_option4",
@@ -429,6 +492,20 @@ class Region(GateObject):
         "G4EmDNAPhysics_option7",
         "G4EmDNAPhysics_option8",
     )
+    available_track_structure_em_physics = available_dna_em_physics + ("MicroElec",)
+    available_microelec_base_lists = ("opt3", "opt4")
+    available_microelec_low_energy_ionisation = ("penelope", "none")
+    # MicroElec data limits: (threshold attribute, model, limit, display unit).
+    _microelec_data_limits = (
+        ("microelec_electron_threshold", "e- inelastic", 10 * g4_units.keV, "keV"),
+        ("microelec_electron_threshold", "e- elastic", 500 * g4_units.keV, "keV"),
+        ("microelec_proton_threshold", "proton inelastic", 10 * g4_units.MeV, "MeV"),
+    )
+    # EM constructor matching each MicroElec base list.
+    _microelec_base_list_em_constructors = {
+        "opt3": "G4EmStandardPhysics_option3",
+        "opt4": "G4EmStandardPhysics_option4",
+    }
 
     user_info_defaults = {}
     user_info_defaults["user_limits"] = (
@@ -484,8 +561,74 @@ class Region(GateObject):
             "`G4EmDNAPhysics_option6`, `G4EmDNAPhysics_option7`, and "
             "`G4EmDNAPhysics_option8`. "
             "GATE maps these values internally to the shorter Geant4 region-activation "
-            "identifiers required by `G4EmParameters::AddDNA(...)`.",
+            "identifiers required by `G4EmParameters::AddDNA(...)`. "
+            "`MicroElec` selects the Geant4 MicroElec models, configured with "
+            "the `microelec_*` attributes or "
+            "`PhysicsManager.set_microelec_em_physics(...)`. "
+            "A DNA region cannot be switched to MicroElec or vice versa without "
+            "resetting it to None first.",
             "allowed_values": available_track_structure_em_physics + (None,),
+            "setter_hook": _setter_hook_track_structure_em_physics,
+        },
+    )
+    # --- MicroElec (track_structure_em_physics == "MicroElec") ---------------
+    user_info_defaults["microelec_electron_threshold"] = (
+        1.0 * g4_units.keV,
+        {
+            "doc": "Energy below which e- use the MicroElec models and above it, "
+            "the base-list models. Each MicroElec e- model ends at the lower "
+            "of this value and its data limit (inelastic 10 keV, elastic "
+            "500 keV).",
+        },
+    )
+    user_info_defaults["microelec_proton_threshold"] = (
+        2.0 * g4_units.MeV,
+        {
+            "doc": "Energy below which protons use the MicroElec model, and above "
+            "it, the base-list models (Bragg/BetheBloch). Capped at 10 MeV.",
+        },
+    )
+    user_info_defaults["microelec_base_list"] = (
+        "opt4",
+        {
+            "doc": "Models used above the MicroElec thresholds in the region: "
+            "'opt3' (those of G4EmStandardPhysics_option3) or 'opt4' (those of "
+            "G4EmStandardPhysics_option4). Use the option of physics_list_name, "
+            "e.g. 'opt4' with G4EmStandardPhysics_option4 or QGSP_BIC_EMZ; "
+            "otherwise the models change at the region boundary (warning).",
+            "allowed_values": available_microelec_base_lists,
+            "setter_hook": _setter_hook_lowercase,
+        },
+    )
+    user_info_defaults["microelec_low_energy_ionisation"] = (
+        None,
+        {
+            "doc": "e- ionisation model between the electron threshold and "
+            "100 keV: 'penelope' or 'none' (MollerBhabha only). None: penelope "
+            "for opt4, none for opt3. opt3 accepts only 'none'.",
+            "allowed_values": available_microelec_low_energy_ionisation + (None,),
+            "setter_hook": _setter_hook_lowercase,
+        },
+    )
+    user_info_defaults["microelec_activate_proton_models"] = (
+        True,
+        {
+            "doc": "Use the MicroElec model for protons. If False, protons keep "
+            "the base-list models in the region.",
+        },
+    )
+    user_info_defaults["microelec_activate_alpha_models"] = (
+        True,
+        {
+            "doc": "Use the MicroElec model for alphas. If False, alphas keep "
+            "the base-list models in the region.",
+        },
+    )
+    user_info_defaults["microelec_activate_ion_models"] = (
+        True,
+        {
+            "doc": "Use the MicroElec model for generic ions. If False, ions "
+            "keep the base-list models in the region.",
         },
     )
 
@@ -584,6 +727,8 @@ class Region(GateObject):
         # during geometry construction.
         self.resolve_root_logical_volumes()
         self.check_root_logical_volumes_not_parameterised()
+        if self.track_structure_em_physics == "MicroElec":
+            self._validate_microelec_config()
 
     def check_root_logical_volumes_not_parameterised(self):
         """A region cannot start at a volume placed by a parameterisation
@@ -625,6 +770,82 @@ class Region(GateObject):
                     f"repeated volumes '{repeated}' (and to the other "
                     f"daughters of '{vol.mother}')."
                 )
+
+    def _validate_microelec_config(self):
+        for name in ("microelec_electron_threshold", "microelec_proton_threshold"):
+            value = getattr(self, name)
+            if not isinstance(value, (int, float)) or value <= 0:
+                fatal(
+                    f"Region '{self.name}': {name} must be a positive energy "
+                    f"(in Geant4 units), got {value!r}."
+                )
+        for name, model, limit, unit in self._microelec_data_limits:
+            value = getattr(self, name)
+            if value > limit:
+                u = g4_units[unit]
+                warning(
+                    f"Region '{self.name}': {name}={value / u:g} {unit} exceeds "
+                    f"the MicroElec {model} data limit ({limit / u:g} {unit}), "
+                    f"the MicroElec {model} model ends at {limit / u:g} {unit} "
+                    f"and the base-list model is used above."
+                )
+
+        base_list = self.microelec_base_list
+        lei = self.microelec_low_energy_ionisation
+        if base_list == "opt3" and lei not in (None, "none"):
+            fatal(
+                f"MicroElec region '{self.name}': low_energy_ionisation='{lei}' "
+                f"is not consistent with base_list='opt3', which uses MollerBhabha "
+                f"over the whole range. Use low_energy_ionisation='none' (or leave "
+                f"it unset) with opt3."
+            )
+        physics_list_name = self.physics_manager.physics_list_name
+        expected = self._microelec_base_list_em_constructors[base_list]
+        actual = physics_list_em_constructor_name(physics_list_name)
+        if actual != expected:
+            warning(
+                f"MicroElec region '{self.name}' uses base_list='{base_list}', "
+                f"which reproduces {expected} above the MicroElec thresholds, but "
+                f"the physics list '{physics_list_name}' uses {actual} as EM "
+                f"constructor. The models inside and outside the region will be "
+                f"inconsistent."
+            )
+
+        for volume_name, volume in self.volumes_in_region().items():
+            material = getattr(volume, "material", None)
+            if (
+                material is not None
+                and microelec_material_stem(material)
+                not in microelec_supported_material_stems
+            ):
+                supported = ", ".join(sorted(microelec_supported_material_stems))
+                fatal(
+                    f"Volume '{volume_name}' is in the MicroElec region "
+                    f"'{self.name}' and uses material '{material}', which is not "
+                    f"supported by the MicroElec physics models. MicroElec data "
+                    f"files are only available for: {supported}. Use one of "
+                    f"these materials, or make the volume the root of another "
+                    f"region."
+                )
+
+    def volumes_in_region(self):
+        """Volumes in the region, by name: the root volumes and their daughters,
+        down to the root volumes of other regions."""
+        daughters = {}
+        for vol in self.simulation.volume_manager.volumes.values():
+            daughters.setdefault(vol.mother, []).append(vol)
+        regions_lut = self.physics_manager.volumes_regions_lut
+        volumes = {}
+        stack = list(self.root_logical_volumes.values())
+        while stack:
+            vol = stack.pop()
+            volumes[vol.name] = vol
+            stack.extend(
+                d
+                for d in daughters.get(vol.name, [])
+                if regions_lut.get(d.name, self) is self
+            )
+        return volumes
 
     def dump_production_cuts(self):
         s = ""
@@ -704,8 +925,35 @@ class Region(GateObject):
                     )
                     self.g4_production_cuts.SetProductionCut(global_cut, g4_pname)
 
+        if self.track_structure_em_physics == "MicroElec":
+            self._set_microelec_electron_cut()
+
         self.g4_region.SetProductionCuts(self.g4_production_cuts)
         self._g4_production_cuts_initialized = True
+
+    def _set_microelec_electron_cut(self):
+        """Set the e- cut of a MicroElec region to ``microelec_electron_cut``
+        unless the user set one."""
+        cuts = self.user_info["production_cuts"]
+        user_cut = cuts.get("all")
+        if user_cut is None:
+            user_cut = cuts.get("electron")
+        nm = g4_units.nm
+        if user_cut is None:
+            self.g4_production_cuts.SetProductionCut(microelec_electron_cut, "e-")
+            logger.info(
+                f"MicroElec region '{self.name}': e- production cut set to "
+                f"{microelec_electron_cut / nm:g} nm."
+            )
+        elif user_cut > microelec_electron_cut:
+            warning(
+                f"MicroElec region '{self.name}': the e- production cut "
+                f"({user_cut / nm:g} nm) is also the final range of the "
+                f"energy-loss steps. Electrons above the MicroElec threshold "
+                f"with a range below it can be stopped in one step without "
+                f"reaching the MicroElec models. Leave the e- cut unset to get "
+                f"{microelec_electron_cut / nm:g} nm."
+            )
 
     def initialize_g4_user_limits(self):
         if self.g4_region is None:
