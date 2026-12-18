@@ -58,6 +58,13 @@ If you want to activate one of them, say G4EmDNAPhysics, you add this line to yo
     sim.physics_manager.special_physics_constructors.G4EmDNAPhysics = True
 
 
+Track-structure physics
+-----------------------
+
+Track-structure EM physics follows low-energy particles interaction by interaction. GATE sets it per region, while the rest of the geometry keeps the physics list:
+
+- Geant4-DNA, for water: see :doc:`user_guide_chemistry`.
+- MicroElec, for materials of micro- and nanoelectronics (silicon, metals, oxides): see :doc:`user_guide_microelec`.
 
 
 Radioactive Decay
