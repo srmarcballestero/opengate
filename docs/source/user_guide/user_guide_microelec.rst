@@ -5,6 +5,12 @@ MicroElec is the Geant4 package for track-structure simulation of electrons, pro
 
 In GATE, MicroElec is set per region, in the same way as the Geant4-DNA track-structure physics (see :doc:`user_guide_chemistry`). The rest of the geometry keeps the standard EM physics of the physics list. Inside a MicroElec region, MicroElec models are used below a user-defined energy threshold, and the models of a standard EM list (``opt3`` or ``opt4``) above it.
 
+.. image:: ../figures/microelec_tracks.png
+   :target: ../_images/microelec_tracks.png
+   :alt: Tracks of 1 MeV protons crossing a 100 nm aluminium foil, without and with MicroElec (click to enlarge)
+
+**Figure 1.** Twelve 1 MeV protons (cyan) crossing a 100 nm aluminium foil in vacuum, with ``G4EmStandardPhysics_option4``. The protons start at the same positions in both panels. Left: standard physics only, with the default production cuts. Right: MicroElec active in the foil. The protons produce low-energy electrons (red), which are tracked down to a few eV in the foil, and some of which escape into the vacuum. Script: ``docs/figures_scripts/make_figure_microelec_tracks.py``.
+
 Quick example
 -------------
 
