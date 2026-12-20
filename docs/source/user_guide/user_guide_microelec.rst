@@ -93,7 +93,7 @@ Example with all the options:
        activate_ion_models=False,
    )
 
-**One kind of track-structure physics per region.** A region cannot use DNA and MicroElec at the same time. To replace one by the other, set ``track_structure_em_physics`` of the region to ``None`` first.
+**One kind of track-structure physics per region.** A region cannot use DNA and MicroElec at the same time. If you set ``track_structure_em_physics`` again, the new value replaces the old one.
 
 Models in a MicroElec region
 ----------------------------
